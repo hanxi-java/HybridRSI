@@ -286,3 +286,138 @@ def inference_suite(suite):
     """Strip source, labels, answer offsets and other private grading metadata."""
     return dict(cases=[dict(case=c["case"], task=c["task"], prompt=c["prompt"].copy(),
                             input_tokens=c["input_tokens"], max_tokens=c["max_tokens"]) for c in suite["cases"]])
+
+
+def _prediction(text, task, thinking_open):
+    """Parse a single final answer. Never extract a letter or number from reasoning."""
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if thinking_open:
+        text = "<think>" + text
+    if text.startswith("<think>"):
+        reasoning, closed, text = text.partition("</think>")
+        if not closed or reasoning.count("<think>") != 1:
+            return None
+        text = text.strip()
+    text = re.sub(r"^(?:final answer|answer|答案)\s*[:：]\s*", "", text, flags=re.I)
+    text = re.sub(r"[.。]$", "", text).strip()
+    for left, right in (("**", "**"), (r"\boxed{", "}"), ("(", ")")):
+        if text.startswith(left) and text.endswith(right):
+            text = text[len(left):-len(right)].strip()
+    if task == "gpqa":
+        return text.upper() if re.fullmatch("[A-Da-d]", text) else None
+    if task == "retrieval":
+        return text if re.fullmatch("[0-9]{8}", text) else None
+    if task == "math" and re.fullmatch(r"[+-]?[0-9]{1,40}", text):
+        return str(int(text))
+    return None
+
+
+def _invalid(item, result):
+    if not isinstance(result, dict):
+        return "missing" if result is None else "invalid_result"
+    if "error" in result:
+        return "inference_error"
+    if not g._ids(result.get("prompt_ids")) or result["prompt_ids"] != item["prompt"]:
+        return "input_mismatch"
+    if not g._ids(result.get("token_ids")) or len(result["token_ids"]) > item["max_tokens"]:
+        return "invalid_output_ids"
+    if result.get("finish_reason") not in ("length", "stop"):
+        return "unknown_finish_reason"
+    if result["finish_reason"] == "length" and len(result["token_ids"]) != item["max_tokens"]:
+        return "incomplete_length"
+    return None
+
+
+def _grade(item, result, eos, tokenizer):
+    reason = _invalid(item, result)
+    if reason:
+        return dict(status="missing" if reason == "missing" else "failed", reason=reason)
+    ids = result["token_ids"]
+    first = next((i for i, t in enumerate(ids) if t in eos), None)
+    row = dict(finish_reason=result["finish_reason"], output_tokens=len(ids),
+               output_digest=g._digest(ids), first_eos=first)
+    if first is not None and first != len(ids)-1:
+        return dict(row, status="failed", reason="tokens_after_eos")
+    if result["finish_reason"] == "length":
+        return dict(row, status="truncated")
+    # Some engines suppress the stop token. Keep these stops separate from observed EOS.
+    row["termination"] = "natural_eos" if first is not None else "stop_without_eos"
+    if tokenizer is None:
+        text = result.get("text")
+        if not isinstance(text, str):
+            return dict(row, status="failed", reason="missing_decoded_answer")
+    else:
+        try:
+            text = tokenizer.decode(ids[:first], skip_special_tokens=False)
+        except (TypeError, ValueError, RuntimeError, IndexError, OverflowError) as exc:
+            return dict(row, status="failed", reason=f"decode_{type(exc).__name__}")
+    pred = _prediction(text, item["task"], item["meta"]["thinking_open"])
+    if pred is None:
+        return dict(row, status="invalid_answer")
+    return dict(row, prediction=pred, status="correct" if pred == item["answer"] else "wrong")
+
+
+def _counts(rows):
+    counts = {name: sum(r["status"] == name for r in rows)
+              for name in ("correct", "wrong", "truncated", "failed", "missing", "invalid_answer")}
+    for name in ("natural_eos", "stop_without_eos"):
+        counts[name] = sum(r.get("termination") == name for r in rows)
+    return dict(total=len(rows), accuracy=counts["correct"]/len(rows) if rows else None, **counts)
+
+
+def _group(rows, key):
+    groups = {}
+    for row in rows:
+        if key in row:
+            groups.setdefault(str(row[key]), []).append(row)
+    return {k: _counts(group) for k, group in groups.items()}
+
+
+def score(suite, results, *, eos_ids=(), tokenizer=None):
+    """Grade a mapping from case name to worker result. Missing or capped responses earn zero."""
+    if not isinstance(results, dict) or not all(g._int(t, 0) for t in eos_ids):
+        raise ValueError("expected results by case and integer EOS IDs")
+    eos = set(eos_ids)
+    rows = []
+    for item in suite["cases"]:
+        name, task, meta = item["case"], item["task"], item["meta"]
+        if task == "math" and str(math_answer(meta)) != item["answer"]:
+            raise ValueError(f"{name} arithmetic key changed")
+        row = dict(case=name, task=task, input_digest=g._digest(item["prompt"]),
+                   **_grade(item, results.get(name), eos, tokenizer))
+        if task == "retrieval":
+            row.update(length=item["input_tokens"], depth=meta["depth"])
+        if task == "math":
+            row["math_kind"] = meta["kind"]
+        rows.append(row)
+    return dict(official_score=False, enable_thinking=suite["enable_thinking"],
+                suite_digest=g._digest(suite), eos_ids=sorted(eos), overall=_counts(rows),
+                by_task=_group(rows, "task"), by_length=_group(rows, "length"),
+                by_depth=_group(rows, "depth"), by_math_kind=_group(rows, "math_kind"),
+                unexpected_cases=sorted(set(results)-{r["case"] for r in rows}), rows=rows)
+
+
+def compare(suite, results_a, results_b):
+    """Compare every returned ID, including reasoning and EOS. Indexing starts at zero."""
+    rows = []
+    for item in suite["cases"]:
+        name = item["case"]
+        a, b = results_a.get(name), results_b.get(name)
+        row = dict(case=name, task=item["task"])
+        rows.append(row)
+        left, right = _invalid(item, a), _invalid(item, b)
+        if left or right:
+            row.update(status="unavailable", reason_a=left, reason_b=right)
+            continue
+        x, y = a["token_ids"], b["token_ids"]
+        row.update(tokens_a=len(x), tokens_b=len(y), finish_a=a["finish_reason"], finish_b=b["finish_reason"])
+        if x == y:
+            row.update(status="equal", first_difference=None)
+        else:
+            i = next((j for j, (u, v) in enumerate(zip(x, y)) if u != v), min(len(x), len(y)))
+            row.update(status="different", first_difference=i, token_a=x[i] if i < len(x) else None,
+                       token_b=y[i] if i < len(y) else None)
+    counts = {key: sum(r["status"] == key for r in rows) for key in ("equal", "different", "unavailable")}
+    return dict(total=len(rows), index_base=0, rows=rows, **counts)
