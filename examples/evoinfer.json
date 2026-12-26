@@ -1,0 +1,46 @@
+{
+  "scenario": {
+    "model": "local",
+    "device": "cpu",
+    "options": {
+      "seed": 41,
+      "dtype": "float32"
+    }
+  },
+  "fitness": {
+    "strategy": "evoinfer",
+    "reference": {
+      "name": "frozen",
+      "cwd": "../../HybridInfer"
+    },
+    "dev": "evo-dev.json",
+    "holdout": "evo-holdout.json",
+    "warmup": 1,
+    "reps": 3,
+    "extra_pairs": 2
+  },
+  "baseline": {
+    "name": "chunk8",
+    "cwd": "../../HybridInfer",
+    "knobs": {
+      "prefill_chunk": 8
+    }
+  },
+  "candidates": [
+    {
+      "name": "chunk128",
+      "cwd": "../../HybridInfer",
+      "knobs": {
+        "prefill_chunk": 128
+      },
+      "hypothesis": "Larger prefill tiles reduce launch overhead at fixed decode length."
+    }
+  ],
+  "gates": {
+    "min_gain": 0.03,
+    "max_p95_growth": 0.25
+  },
+  "aa_pairs": 3,
+  "pairs": 3,
+  "timeout_s": 300
+}
