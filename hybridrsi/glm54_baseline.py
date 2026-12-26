@@ -4,7 +4,7 @@ Run A as one controller, B under single-node torchrun with eight processes.
 The external reviewer supplies the gate. This recorder neither scores nor promotes.
 """
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
 import os
@@ -34,7 +34,7 @@ def plan(cfg, suite, gate, target):
     if ("worker_extension_cls" in args or "profiler_config" in args
             or any(os.environ.get(k, "").lower() not in ("", "0", "false", "off")
                    for k in ("VLLM_TORCH_PROFILER_DIR", "PROFILING_MODE", "PROFILING_OPTIONS",
-                             "ASCEND_PROFILER_OUTPUT", "ASCEND_PROCESS_LOG_PATH_FOR_PROFILING"))):
+                             "ASCEND_PROFILER_OUTPUT"))):
         raise ValueError("disable profiling and custom worker extensions for baseline timing")
     launch = answers.options(cfg, target)
     if target == "A":
@@ -105,7 +105,7 @@ def _peaks(groups):
     return [dict(rank=i, **{k: max(rows[i][k] for rows in groups) for k in PEAKS}) for i in range(8)]
 
 
-def _startup(worker, target, args, before_load, create_ms):
+def _startup(worker, target, args, before_load, create_ms, identity):
     if target == "A":
         config = worker.engine.vllm_config
         live = g._runtime(worker, args)
@@ -115,9 +115,10 @@ def _startup(worker, target, args, before_load, create_ms):
         rank = worker.rank
         config = rank.cfg
         live = tp.resolved(rank, args, 4096)
-        reports = tp.gather(rank.tp, dict(runtime=live, before=before_load, create_ms=create_ms,
+        reports = tp.gather(rank.tp, dict(runtime=live, identity=identity, before=before_load, create_ms=create_ms,
                                          moe=worker.moe_tp.report()["mode"], measured=worker.measure_deliveries))
-        if any(r["runtime"] != live or r["moe"] != "off" or r["measured"] is not True for r in reports):
+        if any(r["runtime"] != live or r["identity"] != identity
+               or r["moe"] != "off" or r["measured"] is not True for r in reports):
             raise RuntimeError("inconsistent or optimized Direct ranks")
         before = _check_memory([r["before"] for r in reports])
         times = [r["create_ms"] for r in reports]
@@ -132,6 +133,24 @@ def _startup(worker, target, args, before_load, create_ms):
 def _event(stream, kind, **data):
     print(json.dumps(dict(kind=kind, wall_ns=time.time_ns(), **data), allow_nan=False,
                      separators=(",", ":")), file=stream, flush=True)
+
+
+@contextmanager
+def _review(worker, target):
+    """Finish host-side checks on all Direct ranks before another collective."""
+    error = None
+    try:
+        yield
+    except BaseException as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        # Never add this handshake inside worker.infer or after a failed device
+        # collective. All participants must have reached the same host boundary.
+        if target == "B":
+            errors = tp.gather(worker.rank.tp, error)
+            if error is None and any(errors):
+                raise RuntimeError("Direct peer rejected the run: " + next(e for e in errors if e))
 
 
 def _sample(target, item, result, expected, seen):
@@ -161,29 +180,36 @@ def measure(worker, target, suite, eos_ids, stream):
             request = dict(prompt=item["prompt"].copy(), max_tokens=item["max_tokens"], ignore_eos=True)
             key = dict(case=item["case"], rep=rep, warmup=rep < 0, cold=index == 0 and rep < 0)
             before = _memory(worker, target, "before_request")
-            if stream is not None:
-                _event(stream, "before_request", **key, memory=before)
-                print("BEGIN", time.time_ns(), item["case"], rep, flush=True)
+            with _review(worker, target):
+                if stream is not None:
+                    _event(stream, "before_request", **key, memory=before)
+                    print("BEGIN", time.time_ns(), item["case"], rep, flush=True)
             start_ns = time.perf_counter_ns()
             result = worker.infer(request if stream is not None else None)
             elapsed = (time.perf_counter_ns() - start_ns) / 1e6
-            after = _memory(worker, target, "after_request")
-            if stream is None:
-                continue
-            # Keep complete IDs and original (time, count) packets even on a
-            # later validation failure. A packet can contain multiple tokens.
-            first = next((i for i, token in enumerate(result["token_ids"]) if token in eos_ids), None)
-            _event(stream, "request", **key, first_eos=first, infer_wall_ms=elapsed, memory=after, result=result)
-            sample = _sample(target, item, result, expected, seen)
-            if expected is None:
-                expected = result["token_ids"].copy()
-            row = dict(**key, first_eos=first, infer_wall_ms=elapsed, output_digest=sample["output_digest"],
-                       **{k: sample["metrics"][k] for k in METRICS})
-            print("END", time.time_ns(), row, flush=True)
-            records.append(row)
-            if rep >= 0:
-                samples.append(sample)
-                memory.append(after)
+            try:
+                after = _memory(worker, target, "after_request")
+            except BaseException:
+                if stream is not None:
+                    _event(stream, "incomplete_request", **key, infer_wall_ms=elapsed, result=result)
+                raise
+            with _review(worker, target):
+                if stream is None:
+                    continue
+                # Keep complete IDs and original (time, count) packets even on a
+                # later validation failure. A packet can contain multiple tokens.
+                first = next((i for i, token in enumerate(result["token_ids"]) if token in eos_ids), None)
+                _event(stream, "request", **key, first_eos=first, infer_wall_ms=elapsed, memory=after, result=result)
+                sample = _sample(target, item, result, expected, seen)
+                if expected is None:
+                    expected = result["token_ids"].copy()
+                row = dict(**key, first_eos=first, infer_wall_ms=elapsed, output_digest=sample["output_digest"],
+                           **{k: sample["metrics"][k] for k in METRICS})
+                print("END", time.time_ns(), row, flush=True)
+                records.append(row)
+                if rep >= 0:
+                    samples.append(sample)
+                    memory.append(after)
         if stream is not None:
             results.append(dict(case=item["case"], input_tokens=item["input_tokens"], max_tokens=item["max_tokens"],
                                 input_digest=samples[0]["input_digest"], output_digest=samples[0]["output_digest"],
@@ -231,10 +257,11 @@ def run(cfg, suite, gate, target, out):
                 elapsed = (time.perf_counter_ns() - start) / 1e6
                 if target == "B" and worker.rank.primary != (local == 0):
                     raise RuntimeError("unexpected Direct primary")
-                startup = _startup(worker, target, cfg["engine_args"], before, elapsed)
-                if stream is not None:
-                    g._write(out / "runtime.json", startup)
-                    _event(stream, "initialized", **startup)
+                startup = _startup(worker, target, cfg["engine_args"], before, elapsed, g._digest(identity))
+                with _review(worker, target):
+                    if stream is not None:
+                        g._write(out / "runtime.json", startup)
+                        _event(stream, "initialized", **startup)
                 results = measure(worker, target, suite, gate["eos_ids"], stream)
             finally:
                 worker.close()

@@ -147,6 +147,8 @@ class BaselineTest(unittest.TestCase):
 
         def gather(tp, row):
             self.assertIs(tp, rank.tp)
+            if row is None or isinstance(row, str):
+                return [row] + [None]*7
             if "runtime" in row:
                 return [dict(row, before=memory(i)) for i in range(8)]
             return [memory(i) for i in range(8)]
@@ -160,6 +162,26 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(self.worker.infer.call_count, 16)
         self.assertNotIn("prefill_chunk", self.worker.infer.call_args.args[0])
         self.worker.close.assert_called_once()
+
+    def test_direct_follower_stops_on_primary_rejection(self):
+        with patch.object(b, "_memory"), patch.object(b.tp, "gather", side_effect=[
+                [None]*8, ["token mismatch"] + [None]*7]):
+            with self.assertRaisesRegex(RuntimeError, "token mismatch"):
+                b.measure(self.worker, "B", self.suite, [9], None)
+        self.worker.infer.assert_called_once_with(None)
+
+    def test_telemetry_failure_retains_unverified_request(self):
+        rows = [memory(i) for i in range(8)]
+        self.worker.engine.collective_rpc.side_effect = [rows, rows, rows, RuntimeError("RPC lost")]
+        self.worker.infer.side_effect = output
+        with self.assertRaisesRegex(RuntimeError, "RPC lost"):
+            b.run(self.cfg, self.suite, self.gate, "A", self.out)
+        self.worker.close.assert_called_once()
+        self.assertFalse((self.out / "summary.json").exists())
+        incomplete, failure = self.events()[-2:]
+        self.assertEqual(incomplete["kind"], "incomplete_request")
+        self.assertEqual(len(incomplete["result"]["token_ids"]), 2048)
+        self.assertEqual(failure["kind"], "failure")
 
     def test_failure_preserves_raw_evidence_without_summary(self):
         self.worker.engine.collective_rpc.return_value = [memory(i) for i in range(8)]
