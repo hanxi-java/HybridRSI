@@ -220,11 +220,11 @@ class DirectTests(unittest.TestCase):
         pairs[0][0] = path
         with self.assertRaisesRegex(ValueError, "reference_sha256"):
             direct.evaluate(a, suite, ref, b, pairs)
-        # An otherwise valid new process may not reuse the reference PID.
+        # Keep A1 in its original [3, 4] slot so only the duplicate reference PID is invalid.
         replacement = self.root / "pid"
         rec = direct.Recorder(replacement, a, suite, reference=ref, **metadata(a))
         rec.header["pid"] = 100
-        with rec:
+        with patch.object(direct.time, "time_ns", side_effect=[3, 4]), rec:
             for i, (case, rep, req) in enumerate(direct.requests(suite)):
                 rec.add(case, rep, sample(req, 4096, 500+i, 2))
         pairs[0][0] = replacement
