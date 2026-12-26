@@ -68,9 +68,12 @@ def _gpqa_row(raw):
             correct = LETTERS.index(key) if len(key) == 1 and key in LETTERS else options.index(correct)
     if (not isinstance(question, str) or not question.strip() or not isinstance(options, list)
             or len(options) != 4 or not all(isinstance(x, str) and x.strip() for x in options)
-            or len({x.strip() for x in options}) != 4 or type(correct) is not int or not 0 <= correct < 4):
-        raise ValueError("expected a question, four distinct options and a known answer")
-    return question.strip(), [x.strip() for x in options], correct
+            or type(correct) is not int or not 0 <= correct < 4):
+        raise ValueError("expected a question, four options and a known answer")
+    options = [x.strip() for x in options]
+    if options.count(options[correct]) != 1:
+        raise ValueError("correct answer must be unique")
+    return question.strip(), options, correct
 
 
 def _gpqa(path, limit, seed):
@@ -96,7 +99,8 @@ def _gpqa(path, limit, seed):
         options = "\n".join(f"{label}. {choices[j]}" for label, j in zip(LETTERS, perm))
         content = (f"{question}\n\n{options}\n\n"
                    "Reply with exactly one letter (A, B, C or D). Do not include any explanation.")
-        yield f"gpqa-{i+1:04d}", content, LETTERS[perm.index(correct)], dict(source_row=i+1)
+        yield f"gpqa-{i+1:04d}", content, LETTERS[perm.index(correct)], dict(
+            source_row=i+1, duplicate_distractors=len(set(choices)) < 4)
 
 
 def math_answer(meta):
