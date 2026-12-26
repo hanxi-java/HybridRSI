@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hybridrsi.experiment import evaluate, load_metrics
-from hybridrsi.glm54 import MATRIX, _case, _timing, main, prefill_configs, run, synthetic_suite
+from hybridrsi.glm54 import MATRIX, _case, _digest, _timing, main, prefill_configs, run, synthetic_suite
 
 
 def config():
@@ -18,12 +18,18 @@ def config():
                 engine_args=dict(model="test-weights", dtype="bfloat16", seed=1,
                                  quantization=None, kv_cache_dtype="bfloat16",
                                  tensor_parallel_size=8, enable_expert_parallel=True,
-                                 speculative_config={"num_speculative_tokens": 1, "enforce_eager": True}))
+                                 enforce_eager=False, compilation_config=dict(cudagraph_mode="FULL_DECODE_ONLY"),
+                                 speculative_config=dict(method="mtp", num_speculative_tokens=1, enforce_eager=True)))
 
 
 def resolved(args):
+    spec = args.get("speculative_config")
     return NS(model_config=NS(model=args["model"], dtype="torch.bfloat16", seed=1,
-                              quantization=None, max_model_len=132096),
+                              quantization=None, max_model_len=132096,
+                              enforce_eager=args.get("enforce_eager", True)),
+              load_config=NS(load_format=args.get("load_format", "auto")),
+              compilation_config=NS(cudagraph_mode=NS(name="FULL_DECODE_ONLY" if spec else "NONE")),
+              speculative_config=NS(**spec) if spec else None,
               scheduler_config=NS(max_num_seqs=1, enable_chunked_prefill=True,
                                   max_num_batched_tokens=args["max_num_batched_tokens"],
                                   max_num_scheduled_tokens=None),
@@ -38,7 +44,8 @@ def output(request, first=10., gap=2.):
     ids = prompt if isinstance(prompt, list) else [1234] * int(prompt.split()[-1])
     packets = [[first + i * gap, 1] for i in range(n)]
     return dict(prompt_ids=ids, token_ids=[9] * n, hits=0, text="do not persist",
-                spec={"num_spec_steps": n - 1}, metrics=dict(
+                spec=dict(num_spec_steps=n - 1, num_draft_tokens=n - 1, num_accepted_draft_tokens=0,
+                          acceptance_histogram=[n - 1, 0]), metrics=dict(
                     ttft_ms=first, tpot_ms=gap, elapsed_ms=packets[-1][0] + 5,
                     token_gap_p95_ms=gap, token_gap_p99_ms=gap, packets=packets))
 
@@ -144,7 +151,7 @@ class GLM54Tests(unittest.TestCase):
         req = dict(prompt=[1, 2], max_tokens=3)
         self.worker.infer.side_effect = [
             output(req, 999, 999), output(req, 100, 1), output(req, 2, 2), output(req, 1, 3)]
-        row = _case(self.worker, dict(req, case="demo", input_tokens=2), self.suite, None)
+        row = _case(self.worker, dict(req, case="demo", input_tokens=2), self.suite, None, mtp=True)
         self.assertEqual((row["ttft_ms"], row["tpot_ms"], row["last_token_ms"], row["p95_ms"]),
                          (2, 2, 7, 3))
         for packets in ([], [[1, 3]], [[1, 1], [2, 1]], [[1, False]], [[2, 1], [1, 2]],
@@ -207,6 +214,14 @@ class GLM54Tests(unittest.TestCase):
         for group, key, val in (("cache_config", "enable_prefix_caching", True),
                                 ("parallel_config", "enable_expert_parallel", False),
                                 ("model_config", "dtype", "torch.float16"),
+                                ("load_config", "load_format", "dummy"),
+                                ("model_config", "enforce_eager", True),
+                                ("speculative_config", "method", "draft_model"),
+                                ("speculative_config", "enforce_eager", False),
+                                ("speculative_config", "draft_load_config", NS(load_format="dummy")),
+                                ("speculative_config", "num_speculative_tokens", 2),
+                                ("speculative_config", "rejection_sample_method", "synthetic"),
+                                ("compilation_config", "cudagraph_mode", NS(name="NONE")),
                                 ("scheduler_config", "max_num_batched_tokens", 1024),
                                 ("scheduler_config", "max_num_scheduled_tokens", 2048)):
             self.worker.reset_mock()
@@ -216,6 +231,69 @@ class GLM54Tests(unittest.TestCase):
                 run(self.cfg, self.suite)
             self.worker.infer.assert_not_called()
             self.worker.close.assert_called_once_with()
+
+    def test_explicit_real_loader_without_mtp(self):
+        cfg = deepcopy(self.cfg)
+        args = cfg["engine_args"]
+        for key in ("speculative_config", "enforce_eager", "compilation_config"):
+            args.pop(key)
+        args["load_format"] = "safetensors"
+        self.worker.infer.side_effect = lambda req: dict(output(req), spec=None)
+        ref = run(cfg, self.suite)
+        self.assertEqual(ref["runtime"]["target_mode"], "NONE")
+        self.assertEqual(ref["runtime"]["load_format"], "safetensors")
+        self.assertIsNone(ref["runtime"]["spec_method"])
+        self.assertTrue(run(cfg, self.suite, ref)["passed"])
+
+    def test_reject_synthetic_weights_and_acceptance(self):
+        args = self.cfg["engine_args"]
+        spec = args["speculative_config"]
+        for delta in (dict(load_format="dummy"), dict(load_format="DUMMY"), dict(load_format="random"),
+                      dict(model="fake-weights"), dict(model_weights="/tmp/dummy"),
+                      dict(speculative_config=dict(spec, draft_load_config={"load_format": "dummy"})),
+                      dict(speculative_config=dict(spec, rejection_sample_method="synthetic")),
+                      dict(speculative_config=dict(spec, synthetic_acceptance_rates=[1.])),
+                      dict(speculative_config=dict(spec, num_speculative_tokens=True)),
+                      dict(speculative_config=dict(spec, enforce_eager=None)),
+                      dict(compilation_config={"cudagraph_mode": "FULL"})):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                run(dict(self.cfg, engine_args=dict(args, **delta)), self.suite)
+        self.factory.assert_not_called()
+        for spec in (None, dict(num_spec_steps=0), dict(num_spec_steps=1, num_draft_tokens=1,
+                                                       num_accepted_draft_tokens=2)):
+            self.worker.infer.side_effect = [dict(output(self.suite["cases"][0]), spec=spec)]
+            with self.assertRaises(ValueError):
+                run(self.cfg, self.suite)
+
+    def test_reference_recomputed_even_with_new_digest(self):
+        ref = run(self.cfg, self.suite)
+        self.factory.reset_mock()
+        with self.assertRaises(ValueError):
+            run(self.cfg, self.suite, dict(ref, evidence_digest="0" * 64))
+        for change in ("config_digest", "ttft_ms", "p95_ms", "last_token_ms", "tpot_ms",
+                       "positive_but_wrong", "missing_metric", "spec", "packets", "digest"):
+            changed = deepcopy(ref)
+            row = changed["results"][0]
+            sample = row["samples"][0]
+            if change == "config_digest":
+                changed[change] = "a" * 64
+            elif change == "positive_but_wrong":
+                row["last_token_ms"] += .5
+            elif change == "missing_metric":
+                del sample["metrics"]["ttft_ms"]
+            elif change == "spec":
+                sample["spec"]["num_draft_tokens"] = 0
+            elif change == "packets":
+                sample["metrics"]["packets"][-1][0] += 1
+            elif change == "digest":
+                sample["output_digest"] = "f" * 64
+            else:
+                row[change] = -1
+            changed.pop("evidence_digest")
+            changed["evidence_digest"] = _digest(changed)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                run(self.cfg, self.suite, changed)
+        self.factory.assert_not_called()
 
     def test_reject_unknown_cache_and_changed_ids(self):
         ref = run(self.cfg, self.suite)

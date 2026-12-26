@@ -7,12 +7,13 @@ import json
 import math
 from pathlib import Path
 from random import Random
+import re
 from statistics import median
 
 from .experiment import load_metrics
 
 
-SCOPE = "glm54_b1_host_nonempty_packets_max_request_gap_p95_v2"
+SCOPE = "glm54_b1_host_nonempty_packets_max_request_gap_p95_v3"
 MATRIX = ((4096, 2048), (16384, 1024), (65536, 1024), (131072, 1024))
 BUDGETS = (4096, 8192, 16384)
 CONTEXT = max(n + m for n, m in MATRIX)
@@ -51,6 +52,43 @@ def synthetic_suite(seed=54):
     ])
 
 
+def _weight_format(value):
+    if value not in ("auto", "safetensors", "pt", "sharded_state", "npcache"):
+        raise ValueError("only real checkpoint loaders are allowed")
+    return value
+
+
+def _execution(args):
+    """Mirror the HybridInfer controller defaults before comparing the resolved engine."""
+    graph = args.get("compilation_config") or {}
+    eager = args.get("enforce_eager", not graph)
+    if not isinstance(graph, dict) or type(eager) is not bool:
+        raise ValueError("declare a compilation_config object and boolean enforce_eager")
+    target = graph.get("cudagraph_mode", "NONE" if eager else None)
+    if target != ("NONE" if eager else "FULL_DECODE_ONLY"):
+        raise ValueError("declare the target graph mode explicitly for graph runs")
+    fmt = _weight_format(args.get("load_format", "auto"))
+    spec = args.get("speculative_config")
+    controls = dict(load_format=fmt, enforce_eager=eager, target_mode=target, spec_method=None,
+                    num_speculative_tokens=None, draft_enforce_eager=None, draft_load_format=None)
+    if spec is None:
+        return controls
+    if (not isinstance(spec, dict) or eager or spec.get("method") != "mtp"
+            or type(spec.get("num_speculative_tokens")) is not int or spec["num_speculative_tokens"] != 1
+            or type(spec.get("enforce_eager")) is not bool
+            or spec.get("rejection_sample_method", "standard") != "standard"
+            or spec.get("draft_sample_method", "greedy") != "greedy"
+            or any(spec.get(k) is not None for k in ("synthetic_acceptance_rates",
+                   "synthetic_acceptance_length", "num_speculative_tokens_per_batch_size"))):
+        raise ValueError("expected real greedy MTP1 with FULL_DECODE_ONLY and explicit draft enforce_eager")
+    draft = spec.get("draft_load_config")
+    if draft is not None and not isinstance(draft, dict):
+        raise ValueError("invalid draft_load_config")
+    draft_fmt = fmt if draft is None else _weight_format(draft.get("load_format", "auto"))
+    return dict(controls, spec_method="mtp", num_speculative_tokens=1,
+                draft_enforce_eager=spec["enforce_eager"], draft_load_format=draft_fmt)
+
+
 def _validate_config(cfg):
     args = cfg.get("engine_args")
     if (not isinstance(args, dict)
@@ -72,10 +110,12 @@ def _validate_config(cfg):
             or not _int(args.get("max_num_batched_tokens")) or "max_num_scheduled_tokens" in args):
         raise ValueError(f"expected B1, no prefix cache/transfer, chunked prefill, context >= {CONTEXT} "
                          "and only max_num_batched_tokens as the budget")
-    spec = args.get("speculative_config")
-    if spec is not None and (not isinstance(spec, dict)
-                             or ("enforce_eager" in spec and type(spec["enforce_eager"]) is not bool)):
-        raise ValueError("expected a speculative_config object with a boolean draft graph flag")
+    _execution(args)
+    for value in (cfg["model_id"], args["model"], args.get("model_weights"),
+                  (args.get("speculative_config") or {}).get("model")):
+        if value and (not _known(value) or re.search(
+                r"(^|[^a-z0-9])(fake|dummy|random|mock|synthetic)([^a-z0-9]|$)", value, re.I)):
+            raise ValueError("expected a real model checkpoint")
 
 
 def prefill_configs(cfg):
@@ -134,6 +174,25 @@ def _runtime(worker, args):
                          **{k: getattr(parallel, k) for k in PARALLEL})
         scheduled = scheduler.max_num_scheduled_tokens
         block = cache.block_size
+        mode = config.compilation_config.cudagraph_mode
+        spec = config.speculative_config
+        fmt = _weight_format(config.load_config.load_format)
+        draft = getattr(spec, "draft_load_config", None)
+        execution = dict(load_format=fmt, enforce_eager=model.enforce_eager,
+                         target_mode=getattr(mode, "name", mode),
+                         spec_method=spec.method if spec is not None else None,
+                         num_speculative_tokens=spec.num_speculative_tokens if spec is not None else None,
+                         draft_enforce_eager=spec.enforce_eager if spec is not None else None,
+                         draft_load_format=None if spec is None else
+                         (fmt if draft is None else _weight_format(draft.load_format)))
+        if (_digest(execution) != _digest(_execution(args))
+                or getattr(model, "model_weights", "") != args.get("model_weights", "")
+                or getattr(spec, "rejection_sample_method", "standard") != "standard"
+                or getattr(spec, "draft_sample_method", "greedy") != "greedy"
+                or any(getattr(spec, k, None) is not None for k in
+                       ("synthetic_acceptance_rates", "synthetic_acceptance_length",
+                        "num_speculative_tokens_per_batch_size"))):
+            raise ValueError("engine changed weights, MTP or graph configuration")
     except AttributeError as exc:
         raise ValueError("missing resolved engine configuration") from exc
     for key, value in effective.items():
@@ -146,7 +205,8 @@ def _runtime(worker, args):
     if not _int(block) or block != args.get("block_size", block):
         raise ValueError("invalid or changed cache block size")
     effective.pop("model")  # The checkpoint path is hashed in the experiment identity.
-    return dict(**effective, block_size=block, effective_budget=budget if scheduled is None else scheduled)
+    return dict(**effective, **execution, block_size=block,
+                effective_budget=budget if scheduled is None else scheduled)
 
 
 def _finite(value):
@@ -197,12 +257,38 @@ def _sample(result, item):
                 metrics=_timing(result["metrics"], len(outputs)), spec=result.get("spec"))
 
 
-def _case(worker, item, suite, golden):
+def _check_spec(spec, mtp):
+    if not mtp:
+        if spec is not None:
+            raise ValueError("unexpected speculation on a non-MTP run")
+        return
+    if not isinstance(spec, dict):
+        raise ValueError("missing per-request MTP1 evidence")
+    steps, proposed, accepted = (spec.get(k) for k in
+                                 ("num_spec_steps", "num_draft_tokens", "num_accepted_draft_tokens"))
+    histogram = spec.get("acceptance_histogram")
+    if (not _int(steps) or not _int(proposed) or not _int(accepted, 0)
+            or not accepted <= proposed <= steps or spec.get("num_spec_tokens", 1) != 1
+            or (histogram is not None and _digest(histogram) != _digest([steps - accepted, accepted]))):
+        raise ValueError("invalid MTP1 proposal or acceptance evidence")
+
+
+def _aggregate(samples):
+    metrics = [r["metrics"] for r in samples]
+    return dict(ttft_ms=median(m["ttft_ms"] for m in metrics),
+                tpot_ms=median(m["tpot_ms"] for m in metrics),
+                last_token_ms=median(m["last_token_ms"] for m in metrics),
+                p95_ms=max(m["token_gap_p95_ms"] for m in metrics),
+                p99_ms=max(m["token_gap_p99_ms"] for m in metrics))
+
+
+def _case(worker, item, suite, golden, mtp=False):
     name, n = item["case"], item["max_tokens"]
     request = dict(prompt=item["prompt"], max_tokens=n, ignore_eos=True)
     samples, expected = [], golden
     for i in range(-suite["warmup"], suite["reps"]):
         sample = _sample(worker.infer(request), item)
+        _check_spec(sample["spec"], mtp)
         if expected is None:
             expected = sample
         else:
@@ -213,17 +299,12 @@ def _case(worker, item, suite, golden):
             samples.append(sample)
 
     first = samples[0]
-    metrics = [r["metrics"] for r in samples]
     return dict(case=name, batch_size=1, length=first["length"], timing_scope=SCOPE,
                 input_tokens=first["length"], max_tokens=n,
                 input_digest=first["input_digest"], output_digest=first["output_digest"],
                 tokens=(n-1)*len(samples), checked_tokens=n*len(samples),
                 prefix_hits=[r["hits"] for r in samples], prefix_hit_rate=0.0,
-                ttft_ms=median(m["ttft_ms"] for m in metrics),
-                tpot_ms=median(m["tpot_ms"] for m in metrics),
-                last_token_ms=median(m["last_token_ms"] for m in metrics),
-                p95_ms=max(m["token_gap_p95_ms"] for m in metrics),
-                p99_ms=max(m["token_gap_p99_ms"] for m in metrics),
+                **_aggregate(samples),
                 stable=True, comparable=True, samples=samples,
                 passed=golden is not None, accuracy=1 if golden is not None else None)
 
@@ -243,19 +324,38 @@ def _identity(cfg, suite):
                 suite_digest=_digest(suite), engine_identity=_digest(fixed))
 
 
-def _reference(reference, identity, cases, controls):
+def _reference(reference, identity, cases, controls, cfg):
     if (reference.get("kind") != "observation" or reference.get("reference_ready") is not True
-            or any(reference.get(k) != v for k, v in identity.items())
+            or reference.get("passed") is not False or reference.get("accuracy") is not None
+            or _digest({k: reference.get(k) for k in identity}) != _digest(identity)
             or not isinstance(reference.get("results"), list)
             or len(reference.get("results", [])) != len(cases)):
         raise ValueError("reference is not comparable or configuration changed")
     if (not all(k in reference for k in controls)
             or sum(reference[k] != v for k, v in controls.items()) > 1):
         raise ValueError("change at most one experimental control relative to the reference")
+    baseline = deepcopy(cfg)
+    args = baseline["engine_args"]
+    args["max_num_batched_tokens"] = reference["max_num_batched_tokens"]
+    mtp = args.get("speculative_config") is not None
+    if mtp:
+        args["speculative_config"]["enforce_eager"] = reference["draft_enforce_eager"]
+    elif reference["draft_enforce_eager"] is not None:
+        raise ValueError("unexpected draft flag on a non-MTP reference")
+    _validate_config(baseline)
+    prior = reference.get("runtime")
+    if (not isinstance(prior, dict) or reference.get("config_digest") != _digest(baseline)
+            or any(prior.get(k) != v for k, v in _execution(args).items())
+            or prior.get("effective_budget") != args["max_num_batched_tokens"]
+            or prior.get("max_num_batched_tokens") != args["max_num_batched_tokens"]
+            or reference.get("evidence_digest") != _digest(
+                {k: v for k, v in reference.items() if k != "evidence_digest"})):
+        raise ValueError("invalid reference configuration or evidence digest")
     reps = identity["reps"]
     for row, item in zip(reference["results"], cases):
         n, m = item["input_tokens"], item["max_tokens"]
         if (row.get("comparable") is not True or row.get("stable") is not True
+                or row.get("passed") is not False or row.get("accuracy") is not None
                 or row.get("case") != item["case"] or row.get("batch_size") != 1
                 or row.get("timing_scope") != SCOPE
                 or row.get("input_tokens") != n or row.get("length") != n or row.get("max_tokens") != m
@@ -266,16 +366,22 @@ def _reference(reference, identity, cases, controls):
                 or len(row.get("samples", [])) != reps):
             raise ValueError("reference case matrix or cache evidence changed")
         for sample in row["samples"]:
-            if (type(sample.get("hits")) is not int or sample["hits"] != 0
+            if (not isinstance(sample, dict) or not isinstance(sample.get("metrics"), dict)
+                    or type(sample.get("hits")) is not int or sample["hits"] != 0
                     or any(sample.get(k) != row.get(k)
                            for k in ("input_digest", "output_digest", "length", "max_tokens"))):
                 raise ValueError("reference sample mismatch")
-            _timing(sample["metrics"], m)
+            _check_spec(sample.get("spec"), mtp)
+            if _digest(sample["metrics"]) != _digest(_timing(sample["metrics"], m)):
+                raise ValueError("reference sample metrics disagree with packets")
+        if any(not _finite(row.get(k)) or row[k] != v for k, v in _aggregate(row["samples"]).items()):
+            raise ValueError("reference aggregates disagree with samples")
     return {row["case"]: row for row in reference["results"]}
 
 
 def _runtime_identity(runtime):
-    return {k: v for k, v in runtime.items() if k not in ("max_num_batched_tokens", "effective_budget")}
+    return {k: v for k, v in runtime.items() if k not in
+            ("max_num_batched_tokens", "effective_budget", "draft_enforce_eager")}
 
 
 def run(cfg, suite, reference=None):
@@ -285,20 +391,17 @@ def run(cfg, suite, reference=None):
     identity = _identity(cfg, suite)
     controls = dict(max_num_batched_tokens=args["max_num_batched_tokens"],
                     draft_enforce_eager=(args.get("speculative_config") or {}).get("enforce_eager"))
-    golden = _reference(reference, identity, suite["cases"], controls) if reference is not None else {}
+    golden = _reference(reference, identity, suite["cases"], controls, cfg) if reference is not None else {}
 
     from hybridinfer import create
     worker = create(dict(model="glm54", backend="vllm_ascend", engine_args=args))
     try:
         runtime = _runtime(worker, args)
-        if reference is not None:
-            prior = reference.get("runtime", {})
-            if (not _int(reference["max_num_batched_tokens"])
-                    or prior.get("effective_budget") != reference["max_num_batched_tokens"]
-                    or prior.get("max_num_batched_tokens") != reference["max_num_batched_tokens"]
-                    or _runtime_identity(runtime) != _runtime_identity(prior)):
-                raise ValueError("resolved engine configuration changed")
-        results = [_case(worker, c, suite, golden.get(c["case"])) for c in suite["cases"]]
+        if reference is not None and (_digest(_runtime_identity(runtime)) !=
+                                      _digest(_runtime_identity(reference["runtime"]))):
+            raise ValueError("resolved engine configuration changed")
+        results = [_case(worker, c, suite, golden.get(c["case"]), runtime["spec_method"] == "mtp")
+                   for c in suite["cases"]]
     finally:
         worker.close()
     report = dict(**identity, **controls, config_digest=_digest(cfg), results=results, runtime=runtime,
@@ -307,6 +410,7 @@ def run(cfg, suite, reference=None):
         report.update(kind="verified", reference_ready=False, reference_digest=_digest(reference),
                       passed=True, accuracy=1)
         load_metrics(report)
+    report["evidence_digest"] = _digest(report)
     return report
 
 
