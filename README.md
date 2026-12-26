@@ -175,3 +175,73 @@ python -m unittest discover -s tests -v
 八卡权重常驻时，用 `hybridrsi.experiment.evaluate_replays(pairs, gates)` 检查交替回放。每对按基线、候选的顺序传入。报告写入从零开始的 `rep` 和实际运行顺序 `order`，偶数组先运行基线，奇数组先运行候选。每个 case 还要给出输入摘要 `input_digest`、计时范围 `timing_scope` 和已检查的 token 数 `checked_tokens`。至少三对，输入、输出、命中率和计时范围必须一致。
 
 结果 `screen_passed` 只反映当前进程中的重复波动，不能据此推断跨重启收益。该接口不写入冷启动晋级历史。完整例子见 [HybridInfer 的 DeepSeek 八卡验证器](https://github.com/HiC4Sh1e/HybridInfer/blob/main/hybridinfer/ds41_report.py)。
+
+## GLM-5.4 混布 B1 推理与预填充分块对照
+
+一次进程启动一个 HybridInfer 的 `glm54 / vllm_ascend` 引擎。每组先预热一次，随后连续提交三次独立请求，每次等到上一请求结束，同一引擎完成预填充和解码。四组均为普通请求，固定贪心采样、`ignore_eos=true`，禁用跨请求前缀复用。矩阵和生成器见 `hybridrsi/glm54.py` 第 15–52 行。
+
+| 默认用例名 | 输入 token | 输出 token | 总长度 | TPOT 分母 |
+| --- | ---: | ---: | ---: | ---: |
+| b1-4096-2048 | 4096 | 2048 | 6144 | 2047 |
+| b1-16384-1024 | 16384 | 1024 | 17408 | 1023 |
+| b1-65536-1024 | 65536 | 1024 | 66560 | 1023 |
+| b1-131072-1024 | 131072 | 1024 | 132096 | 1023 |
+
+### 先在 CPU 上准备输入与配置
+
+在新的实验目录执行下列命令。生成输入和配置只依赖 Python 标准库与 HybridRSI。所有输出路径必须尚未存在。
+
+```bash
+python -m hybridrsi.glm54 --generate-cases --seed 54 --output cases.json
+```
+
+`cases.json` 记录 `synthetic=true`、生成种子、`warmup=1`、`reps=3`，以及四个按表排序的用例。生成器从 [1000, 31999] 顺序采样整数 ID，各用例独立取下一段。执行时核验种子和完整 ID 数组。此输入只用于复现实验，真实文本上的投机接受率及模型质量需另测。
+
+使用实际输入时另存一份用例文件，设置 `synthetic=false`，移除生成种子，逐条将 `prompt` 替换为真实的 token ID 数组或文本。保留每条的 `case`、`input_tokens`、`max_tokens` 以及表中顺序，不设置全局输出长度。文本走后端普通编码，包括分词器可能引入的特殊 token，要求编码后长度精确。数组还要与引擎返回的输入 ID 完全一致。长度不符即中止，程序不截断也不填充。更换输入后须重新生成参考报告。
+
+准备 `base.json`。下例为字段示意，先替换所有占位符，按实际环境核准并行度、EP、权重、精度及缓存类型。用 `model_id` 标记不可变的权重版本或清单摘要，单独留存核验过的权重清单和运行环境版本。程序校验模型标识、引擎参数和运行时配置，未对权重分片逐一计算哈希。未量化时显式填写 `quantization: null`，其他情况填写引擎实际使用的方法。浮点精度应使用引擎规范名称，`dtype` 和 `kv_cache_dtype` 均需明确指定。
+
+```json
+{
+  "model_id": "REPLACE_IMMUTABLE_CHECKPOINT_ID",
+  "device": "REPLACE_HARDWARE_AND_CARD_MAPPING",
+  "topology": "REPLACE_REAL_TOPOLOGY",
+  "engine_args": {
+    "model": "REPLACE_MODEL_PATH",
+    "dtype": "bfloat16",
+    "quantization": null,
+    "kv_cache_dtype": "bfloat16",
+    "seed": 54,
+    "tensor_parallel_size": 8,
+    "enable_expert_parallel": true
+  }
+}
+```
+
+```bash
+python -m hybridrsi.glm54 --generate-configs --config base.json --output scan
+```
+
+生成 `scan/4096.json`、`scan/8192.json`、`scan/16384.json`，仅改变 `max_num_batched_tokens`。缺省补齐 `max_model_len=132096`、`max_num_seqs=1`、`enable_prefix_caching=false` 和 `enable_chunked_prefill=true`。更长上下文保留，冲突配置拒绝。禁止另设 `max_num_scheduled_tokens`。生成与校验见 `hybridrsi/glm54.py` 第 54–149 行。若使用目标图或 MTP，应在生成三档前将已验证的相同配置写入 `base.json`。
+
+### 在已分配的设备上建立参考并配对
+
+安装匹配的 HybridInfer、vLLM、vLLM-Ascend 和 PyTorch。先执行 `python -m hybridrsi doctor`，确认分配后执行 `python -m hybridrsi doctor --probe`。记录实际加载路径、版本、设备与频率策略。以下命令以 4096 为对照，展示参考和一对独立进程的执行方式。
+
+```bash
+python -m hybridrsi.glm54 --config scan/4096.json --cases cases.json --output golden.json
+python -m hybridrsi.glm54 --config scan/4096.json --cases cases.json --reference golden.json --output pair1-A.json
+python -m hybridrsi.glm54 --config scan/8192.json --cases cases.json --reference golden.json --output pair1-B.json
+```
+
+首次运行输出 `kind=observation`，仅通过所有检查的稳定观测可用作参考。正式 A 和 B 均用同一份参考，逐次核对输入与输出摘要、长度以及零命中证据。未知命中数、非零命中、失配、计时异常或引擎覆盖关键参数均使本次运行失败。保存失败进程及日志，不删除失败样本后重新统计。成功的验证报告为 `kind=verified`，`accuracy=1` 表示这四个输入上的生成 token 与参考完全一致。分块预算与草稿图开关分别比较，一次只变一个参数。逻辑见 `hybridrsi/glm54.py` 第 186–310 行。
+
+每个预算候选相对 4096 单独运行至少三对独立进程，依次 AB、BA、AB，保存各自唯一的报告和日志。可使用 `python -m hybridrsi optimize plan.json` 交替启动，计划中 A、B 的 `cmd` 分别对应上述后两条命令，将解释器和输出名替换为 `{python}`、`{output}`，将配置、用例和参考文件列入各自的 `sources`。通用读取和筛选见 `hybridrsi/experiment.py` 第 37–135 行，其判据侧重 TPOT 和 P95。预填充收益还需单独比较各组 TTFT 与末 token 时间。
+
+### 读报告
+
+`hybridrsi/glm54.py` 第 156–228 行根据 `samples[].metrics.packets` 计算每次请求的时间。时间戳从提交开始，单位 ms。TTFT 与 `last_token_ms` 分别取首个和末个非空交付包的时间。若结束通知晚于末个 token，不计入末 token 时间。TPOT 为两者之差除以实际输出数减一。同包内后续 token 的间隔按零计算，每次请求将首 token 后的所有间隔排序，取第 ⌈0.95 × 间隔数⌉ 项。每组 TTFT、TPOT 与末 token 时间分别取中位数，P95 和 P99 分别取该组各请求对应分位数的最大值。原始交付包及可用的投机统计保存在 `samples`，报告不写提示词和生成文本。
+
+`runtime.effective_budget` 记录已核对的调度预算。保留设备侧逐请求实际分块数、每卡峰值内存、缓冲份数、图回放及回退记录。交付包数量无法反推预填充分块数。最长请求按 128 token/页计算，主 KV 组至少需 1032 页，另计窗口、图、投机和工作区。TopK 为 2048 时，每份 int32 索引缓冲按预算乘 2048 再乘 4 字节估算，三档分别约 32、64、128 MiB。以上是容量估算，实际占用需在目标硬件核实。
+
+运行 `python -m unittest discover -s tests -p "test_glm54.py" -v` 检查 CPU 合同。测试使用模拟引擎，调用仓库实际的报告读取与评测函数，见 `tests/test_glm54.py` 第 66–244 行。
