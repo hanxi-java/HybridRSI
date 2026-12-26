@@ -37,6 +37,13 @@ def _history(root, spec, gates):
         for d in row["decisions"]:
             cases = [c for c in d.get("cases", []) if not c["passed"]]
             tags = set()
+            verdict = d.get("verdict")
+            if verdict == "rejected_correctness":
+                tags.add("quality")
+            elif verdict == "rejected_slo":
+                tags.add("tail")
+            elif verdict in ("pooled", "no_gain", "rejected_regression"):
+                tags.add("uncertain")
             if d.get("reason"):
                 why = d["reason"].casefold()
                 if "out of memory" in why or "outofmemoryerror" in why:
@@ -50,7 +57,7 @@ def _history(root, spec, gates):
                     tags.add({"min_gain": "uncertain", "min_prefix_hit": "prefix"}.get(key, "tail"))
             records.append(dict(candidate=d["name"], run=row["folder"], accepted=d["accepted"],
                                 tags=sorted(tags), failed_cases=[c["case"] for c in cases],
-                                tasks=[fingerprints.get(k) for k in (row.get("baseline"),d["name"])],
+                                tasks=[fingerprints.get(k) for k in (d.get("parent", row.get("baseline")),d["name"])],
                                 sources=d.get("source_digests", [])))
         # Only the most recent comparable campaign drives the next round.
         break

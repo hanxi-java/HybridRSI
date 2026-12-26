@@ -207,6 +207,9 @@ def optimize(path, out=None, resume=False):
     path = Path(path).resolve()
     plan = json.loads(path.read_text(encoding="utf-8-sig"))
     root = Path(out).resolve() if out else path.parent / ".hybridrsi"
+    if "fitness" in plan:
+        from .evoinfer import evolve
+        return evolve(path, plan, root, resume)
     spec = plan["scenario"]
     if not isinstance(spec, dict) or not spec or not plan["candidates"]:
         raise ValueError("scenario and candidates required")

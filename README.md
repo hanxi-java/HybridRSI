@@ -1,5 +1,35 @@
 # HybridRSI
 
+## 用 EvoInfer 适应度选择下一代推理实现
+
+从 [可运行计划](examples/evoinfer.json) 开始。将配套 HybridInfer 工作树与本仓库并排放置，在装有 PyTorch 的环境中运行。以下示例使用固定种子的本地解码器和两份公开的合成输入，验证流程。正式验收请另备未向提案方公开的留出集。
+
+```bash
+OMP_NUM_THREADS=1 python -m hybridrsi optimize examples/evoinfer.json
+python -m hybridrsi history examples/.hybridrsi
+# 把新候选追加到 candidates，保留上一轮的获胜任务
+OMP_NUM_THREADS=1 python -m hybridrsi optimize examples/evoinfer.json --resume
+```
+
+计划中的 `fitness.strategy="evoinfer"` 启用这一流程。每个候选是完整的引擎工作树和运行参数。通过时立即成为下个候选的父版本，失败时保留原父版本。只更新实验谱系中的推荐实现，线上服务和模型权重保持原状。未配置 `fitness` 的计划继续使用原有精确摘要与 TPOT 流程。
+
+### 输入与参考实现
+
+- `fitness.dev`、`fitness.holdout` 是相对计划文件的 JSON 路径。每项给出非空的 `prompt` ID 列表与 `max_tokens >= 2`，两个集合不能重叠。每对请求给提示增加一个随机 token，A、B 使用相同输入。只允许固定长度贪心生成、B1、已确认的零缓存命中。
+- `fitness.reference.cwd` 指向冻结的 HybridInfer。示例只比较参数，故可共用只读源码。比较实现变更时分别指定各任务的 `cwd`，固定依赖、设备、精度、权重与拓扑，并在评测期间保持工作树不变。每个计时臂和参考打分使用独立进程。仅在可信环境执行已审核的本地代码，Python 隔离模式不提供系统级沙箱。使用独立权限保护参考、计划、原始轨迹和实验目录，避免将留出集或明细提供给提案方。
+- 本地可调 `knobs.prefill_chunk` 与 `packed_decode`。换成昇腾可将示例中 `scenario.device` 改为 `npu:0`，在容器外确认设备空闲并固定可见卡。正式 GLM 实验将 `scenario.model` 改为 `glm54`，`scenario.config` 放入下文生成的完整配置对象，`scenario.device` 与配置一致。任务的 `knobs` 改成 `{"max_num_batched_tokens":4096}` 与 `{"max_num_batched_tokens":8192}`，或在已有 MTP1 设置下比较 `draft_enforce_eager`。为随机前缀与打分器共预留两个上下文位置。参考侧关闭 MTP，用同一检查点和原始 prompt logprobs。需要后端支持该功能。多节点实验需为每次冷启动配套启动对应副节点，本命令只管理控制节点。
+
+### 判据和证据
+
+1. 冻结参考按候选前缀计算每个输出的 `max(logits) - logits[token]`。分别检查父版本与候选。默认 `fitness.gate` 使用 `tau=0.5`、`hard=1.0`，近似平局 `(0,tau]` 占比至多 2%，轻度违规 `(tau,hard]` 至多 0.1%，更大差距一票否决。相同轨迹只回放一次，计数保留全部正式重复。阈值来自 EvoInfer 的原始场景，新模型需用合法变动与已知错误样本复核。
+2. 对每个父版本先做 `aa_pairs` 对零实验，默认 14 对，示例用 3 对。随后每对都在同一设备先测当前父版本再测候选。每臂每个输入默认预热 1 次、正式 3 次。用两次单 token 请求夹住正式调用，外部计时取全程减去较短的预填充估计为解码时间。按总输出数 / 总耗时计算端到端吞吐，解码吞吐每请求扣除首 token。交付包另用于复算 TPOT 和 P95。拒绝不完整轨迹、重复计时、超出外部时钟或非正解码时间。
+3. 每对增益为候选吞吐 / 本对父版吞吐 − 1。分别按划分与指标估计零实验均值和样本标准差 σ。本实现额外计入固定顺序的偏移，门槛取 `max(min_gain, |零实验均值| + 2σ)`，默认下限 3%。初测至少 3 对。对所有均值同时加减对应的 `σ/√n` 后，若晋级结果会变化，最多追加 `fitness.extra_pairs` 对（默认 2），达到上限用实测均值决策。
+4. 任一指标回退超过其门槛则拒绝。两个划分各至少一项主指标严格越过门槛才可能晋级，默认 `primary=["decode","e2e"]`。两个划分都超过 0.5% 但未达门槛的改动标记 `pooled` 供后续组合。另逐输入检查 P95 中位数增长（默认最多 5%，示例为 25%）和可选的 `max_p95_ms`、`max_tpot_ms`。只有 `accepted` 可晋级。
+
+查看每个 `decision-*.json` 的 `parent`、`null_pairs`、`noise`、`measurements`、`correctness`、`slo_failures` 与 `verdict`。编号子目录保存各臂输入、原始交付和参考差距。正常拒绝仍可完成实验，执行错误会返回非零退出码。续跑验证可信计划、源码摘要、输入和协议。运行 `python -m unittest discover -s tests -p "test_evoinfer.py" -v` 验证边界与连续晋级。
+
+依据 [EvoInfer §3.2](https://doi.org/10.5281/zenodo.24654080)、[gate v2](https://github.com/yangforever17/EvoInfer/blob/fd2d612b1a2da66dd58e5ded8396a7453b4c340c/framework/evo/judge_gate.py) 和 [序贯决策](https://github.com/yangforever17/EvoInfer/blob/fd2d612b1a2da66dd58e5ded8396a7453b4c340c/orchestrator.py) 适配，见 [许可](LICENSE-EvoInfer)。
+
 让 Coding Agent 主持优化时，优先使用 [模式 A](MODE_A.md)。运行 `python -m hybridrsi agent --help` 查看监控、补采、提交、复核和停止命令。Agent 需保持会话并持续读取反馈直到终态。
 
 [DeepSeek TP8 反馈实验](RSI.md) 使用 campaign.py 采集设备计时，按热点和历史收益组合已编译的算子变体及流水深度。设置 RSI_AGENT=1 交由 Agent 决策，默认保留自动搜索。下方 optimize 命令用于静态计划。
