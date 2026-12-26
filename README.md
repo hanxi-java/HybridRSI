@@ -250,3 +250,22 @@ python -m hybridrsi.glm54 --config scan/8192.json --cases cases.json --reference
 `runtime.effective_budget` 记录已核对的调度预算。保留设备侧逐请求实际分块数、每卡峰值内存、缓冲份数、图回放及回退记录。交付包数量无法反推预填充分块数。最长请求按 128 token/页计算，主 KV 组至少需 1032 页，另计窗口、图、投机和工作区。TopK 为 2048 时，每份 int32 索引缓冲按预算乘 2048 再乘 4 字节估算，三档分别约 32、64、128 MiB。以上是容量估算，实际占用需在目标硬件核实。
 
 运行 `python -m unittest discover -s tests -p "test_glm54.py" -v` 检查 CPU 合同。测试使用模拟引擎，调用仓库实际的报告读取与评测函数，见 `tests/test_glm54.py` 第 73–320 行。
+
+### GLM-5.4 四组时延独立复核
+
+对每个候选单独复核，使用同一份 A 配置生成的 `golden.json` 和至少三对独立进程的原始报告。所有报告均须由当前版本生成，包含 `evidence_digest`。按真实执行顺序填写每个 `--pair`，从 AB、BA、AB 开始交替。下例用 4096 对比 8192。
+
+```bash
+python -m hybridrsi.glm54_pairs \
+  --config-a scan/4096.json --config-b scan/8192.json \
+  --reference golden.json --cases cases.json \
+  --pair pair1-A.json pair1-B.json \
+  --pair pair2-B.json pair2-A.json \
+  --pair pair3-A.json pair3-B.json --output latency-8192.json
+```
+
+配置只允许改变一项。分块预算从 4096 改为 8192 或 16384。草稿图实验固定目标图 FULL_DECODE_ONLY 和 MTP=1，仅将草稿 `enforce_eager` 从 true 改为 false。纯算子源码变更无法通过配置摘要证明其唯一性，需另核对提交和运行路径。实现见 `hybridrsi/glm54_pairs.py` 第 25–59 行。
+
+工具核对实际运行配置、参考、输入输出摘要、四组长度、逐请求零命中及投机证据，按原始交付包重算时延并拒绝整份重复计时记录。每组先逐对计算 B/A，再跨对取中位数。四组末 token 时间比值等权平均后须不高于 0.98，且每组末 token 时间、TTFT、TPOT 和间隔 P95 的比值均不得超过 1.05。报告保留每对比值和失败项。逻辑见 `hybridrsi/glm54_pairs.py` 第 60–158 行。
+
+退出码 0 表示通过时延门槛，1 表示已生成未通过的报告，2 表示参数、证据或文件错误。命令不自动晋级。摘要用于核对文件一致性，报告本身无法证明执行时序、进程独立性或 NPU 实际运行。人工复核时仍需比对启动日志、设备与软件版本、峰值内存、图重放和实际算子路径。运行 `python -m unittest discover -s tests -p "test_glm54_pairs.py" -v` 检查 CPU 模拟用例。
