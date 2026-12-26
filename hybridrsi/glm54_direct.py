@@ -28,14 +28,20 @@ def _validate(cfg, suite):
     if ("synthetic" not in suite or any(not isinstance(c["prompt"], list) for c in suite["cases"])
             or (not suite["synthetic"] and "seed" in suite)):
         raise ValueError("declare synthetic, use fixed token IDs and omit generator seed for real inputs")
+    if not suite["synthetic"] and any(
+            c["prompt"] == generated["prompt"]
+            for c, generated in zip(suite["cases"], g.synthetic_suite()["cases"])):
+        raise ValueError("default synthetic input relabeled as real")
 
 
-def requests(suite):
+def requests(suite, *, prefill_chunk=None):
     """All ranks iterate in the same order. Negative repetition numbers are warmups."""
     for item in suite["cases"]:
         for rep in range(-suite["warmup"], suite["reps"]):
-            yield item["case"], rep, dict(prompt=item["prompt"].copy(), max_tokens=item["max_tokens"],
-                                         ignore_eos=True)
+            req = dict(prompt=item["prompt"].copy(), max_tokens=item["max_tokens"], ignore_eos=True)
+            if prefill_chunk is not None:
+                req["prefill_chunk"] = prefill_chunk
+            yield item["case"], rep, req
 
 
 def _line(value):
@@ -55,6 +61,7 @@ class Recorder:
 
     def __enter__(self):
         data = _line(dict(self.header, started_ns=time.time_ns()))
+        self.initial_metadata = g._digest(self.header)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.stream = self.path.open("xb")
         try:
@@ -76,8 +83,10 @@ class Recorder:
 
     def __exit__(self, exc_type, exc, tb):
         with self.stream:
-            end = dict(kind="end", stopped_ns=time.time_ns(),
-                       error=None if exc_type is None else exc_type.__name__)
+            error = None if exc_type is None else exc_type.__name__
+            if error is None and self.initial_metadata != g._digest(self.header):
+                error = "metadata changed during inference"
+            end = dict(kind="end", stopped_ns=time.time_ns(), error=error)
             self.digest.update(_line(end))
             self.stream.write(_line(dict(end, evidence_digest=self.digest.hexdigest())))
 
@@ -132,6 +141,10 @@ def _sample(result, item, budget, golden, seen):
                  cache_start=0, cached_tokens=0, delivery_count=m, itl_samples=m-1,
                  decode_rounds=m-1, itl_source="one_step_per_delivery", itl_estimated=False,
                  tokens_per_round=1.0)
+    if "cache_end" in raw:
+        gate._expect(raw, cache_end=n+m-1)
+    if "fallback_count" in raw:
+        gate._expect(raw, fallback_count=0)
     if any(count != 1 for _, count in raw["packets"]):
         raise ValueError("Direct must deliver one token per packet")
     stamps = [float(t) for t, _ in raw["packets"]]
@@ -168,9 +181,10 @@ def _run(path, cfg, suite, reference, golden, seen):
                 raise ValueError("expected a JSON object")
             file_hash.update(line)
             if entry.get("kind") == "end":
-                gate._expect(entry, error=None)
                 digest.update(_line({k: v for k, v in entry.items() if k != "evidence_digest"}))
                 gate._expect(entry, evidence_digest=digest.hexdigest())
+                if entry["error"] is not None:
+                    raise ValueError(f"recording error: {entry['error']}")
             else:
                 digest.update(line)
             return entry
@@ -240,7 +254,10 @@ def evaluate(config_a, suite, reference, config_b=None, pairs=()):
         order, arms = ("BA" if i % 2 else "AB"), {}
         for side, path in zip(order, pair):
             cfg = config_a if side == "A" else config_b
-            run = _run(path, cfg, suite, ref["sha256"], golden, seen)
+            try:
+                run = _run(path, cfg, suite, ref["sha256"], golden, seen)
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+                raise ValueError(f"pair {i+1} {side}: {exc}") from exc
             if run["pid"] in pids or run["started_ns"] <= previous:
                 raise ValueError("expected independent non-overlapping processes in execution order")
             pids.add(run["pid"])

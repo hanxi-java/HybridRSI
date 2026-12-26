@@ -38,7 +38,7 @@ def sample(req, budget, first, step):
                    tpot_ms=step, delivery_count=m, itl_samples=m-1, itl_ms=step, tokens_per_round=1.0,
                    decode_rounds=m-1, itl_source="one_step_per_delivery", itl_estimated=False,
                    prefill_chunk=budget, prefill_steps=(n-1)//budget+1, decode_steps=m-1,
-                   cache_start=0, cached_tokens=0)
+                   cache_start=0, cache_end=n+m-1, cached_tokens=0, fallback_count=0)
     for q in (50, 95, 99):
         for key in ("token_gap", "itl"):
             metrics[f"{key}_p{q}_ms"] = step
@@ -127,6 +127,22 @@ class DirectTests(unittest.TestCase):
         self.assertFalse(report["latency_passed"])
         self.assertEqual(report["blockers"], ["runtime", "provenance"])
 
+    def test_reject_relabeled_synthetic_prompt_and_drift_during_capture(self):
+        relabeled = g.synthetic_suite()
+        relabeled["synthetic"] = False
+        del relabeled["seed"]
+        with self.assertRaisesRegex(ValueError, "relabeled"):
+            direct.Recorder(self.root / "fake", self.a, relabeled)
+        opts = metadata(self.a)
+        path = self.root / "changed"
+        with direct.Recorder(path, self.a, self.suite, **opts) as rec:
+            for i, (case, rep, req) in enumerate(direct.requests(self.suite, prefill_chunk=4096)):
+                self.assertEqual(req["prefill_chunk"], 4096)
+                rec.add(case, rep, sample(req, 4096, 100+i, 1))
+            opts["provenance"]["fallback_count"] += 1
+        with self.assertRaisesRegex(ValueError, "metadata changed"):
+            direct.evaluate(self.a, self.suite, path)
+
     def test_slow_decode_fails_gate(self):
         report = direct.evaluate(*self.experiment(slow=True))
         self.assertFalse(report["latency_passed"])
@@ -150,7 +166,8 @@ class DirectTests(unittest.TestCase):
         original = sample(next(direct.requests(self.suite))[2], 4096, 100, 2)
         for key, val in (("hits", False), ("spec", {}), ("finish_reason", "stop"),
                          ("prefill_chunk", 8192), ("prefill_steps", 2), ("decode_steps", 12),
-                         ("cache_start", 1), ("cached_tokens", False), ("itl_estimated", True),
+                         ("cache_start", 1), ("cache_end", 18), ("cache_end", 20),
+                         ("fallback_count", 1), ("cached_tokens", False), ("itl_estimated", True),
                          ("itl_source", "packet_estimate"), ("tokens_per_round", True),
                          ("ttft_ms", 1), ("last_token_ms", 1), ("tpot_ms", 1), ("elapsed_ms", 1),
                          ("token_gap_p95_ms", 1), ("itl_p99_ms", 1), ("packets", [])):
