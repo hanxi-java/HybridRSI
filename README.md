@@ -269,3 +269,46 @@ python -m hybridrsi.glm54_pairs \
 工具核对实际运行配置、参考、输入输出摘要、四组长度、逐请求零命中及投机证据，按原始交付包重算时延。程序将同一时刻的交付还原为逐 token 时间，忽略空包并拒绝整份重复计时记录。投机步数不能超过输出长度，投机 token 数必须是整数。每组先逐对计算 B/A，再跨对取中位数。四组末 token 时间比值等权平均后须不高于 0.98，且每组末 token 时间、TTFT、TPOT 和间隔 P95 的比值均不得超过 1.05。报告保留每对比值和失败项。逻辑见 `hybridrsi/glm54_pairs.py` 第 60–160 行。
 
 退出码 0 表示通过时延门槛，1 表示已生成未通过的报告，2 表示参数、证据或文件错误。命令不自动晋级。摘要用于核对文件一致性，报告本身无法证明执行时序、进程独立性或 NPU 实际运行。人工复核时仍需比对启动日志、设备与软件版本、峰值内存、图重放和实际算子路径。运行 `python -m unittest discover -s tests -p "test_glm54_pairs.py" -v` 检查 CPU 模拟用例。
+
+### 单机 Direct TP8 原始请求复核
+
+Direct 单独建立 A 参考。仅适用于 `device="Ascend950DT"`、`topology="single-tp8-ep8-pd-colocated"`、TP8、EP 开、其他并行度和节点数均为 1、B1、`quantization="ascend"`、`enforce_eager=true`、种子 54、关闭投机和缓存复用。支持上表四档精确 ID 输入，真实套件显式设 `synthetic=false` 并删除生成器种子。合成套件单独留存，禁止改标真实。程序能识别默认生成器的原样输入，其他输入仍须核实来源。约束见 `hybridrsi/glm54_direct.py` 第 18–34 行。
+
+在已经分配设备、启用 Direct 主机逐 token 交付和连续 KV 写入检查的常驻进程中调用下例。八个 rank 同步遍历同一套件，只有主 rank 写文件。每次启动使用新的输出路径。先单独启动 A，传入 `reference=None`。其余每个进程均传入该参考的原始 JSONL 文件路径。分块实验中两臂若使用相同的大缓冲区，可把有效预算传给 `requests`。各 rank 实际分配必须满足预算。
+
+```python
+from contextlib import nullcontext
+from hybridrsi.glm54_direct import Recorder, requests
+
+def record_process(worker, path, cfg, suite, runtime, provenance, switches, reference):
+    primary = worker.rank.primary
+    sink = Recorder(path, cfg, suite, runtime=runtime, provenance=provenance,
+                    switches=switches, reference=reference) if primary else nullcontext()
+    with sink as rec:
+        budget = cfg["engine_args"]["max_num_batched_tokens"]
+        for case, rep, req in requests(suite, prefill_chunk=budget):
+            result = worker.infer(req if primary else None)
+            if primary:
+                rec.add(case, rep, result)
+```
+
+记录器见 `hybridrsi/glm54_direct.py` 第 37–91 行。文件头记录 PID、起始时刻、配置和套件摘要、参考文件 SHA-256、运行时信息、来源及开关。每次推理返回后写一行 `kind=request`，包含用例名、重复序号和去掉 `text` 的原始结果。负序号为预热。原始文件含完整输入与输出 ID，应保存在受控目录。结束行记录结束时刻、异常类型与内容摘要。出错时保留全部原始文件和进程日志，禁止删除失败样本重新聚合。
+
+| 参数 | 填写与核验方式 |
+| --- | --- |
+| `runtime` | 从生效配置提取，字段与 `hybridrsi/glm54.py` 第 160–209 行一致。核验字段见 `hybridrsi/glm54_pairs.py` 第 47–59 行。记录实际执行预算、并行度、精度、图模式和块大小，另存静态分配上限。 |
+| `provenance` | `weights_sha256`、`stack_sha256`、`source_sha256` 分别为权重清单、软件与设备环境清单、实际加载源码清单的 64 位小写十六进制摘要。另存原清单。按 rank 顺序填入 `device_ids` 和生效的 `rank_chunks`，计时进程要求 `profiler=false`、`layer_sync=false`、`fallback_count=0`。 |
+| `switches` | 两臂使用同一份可切换源码。只比较分块时，两臂开关必须一致，预算由 4096 改为 8192 或 16384。只比较一个布尔开关时，两份配置完全相同，所有进程显式列出相同的开关键，仅该键从 A 的 false 改为 B 的 true。 |
+
+逐请求检查预热和正式输入、完整输出、固定长度结束、无投机、零命中、缓存起点、分块数及解码轮数。返回 `cache_end` 时须等于输入数加输出数减一。以主机开始时刻为零，`metrics.packets` 每项为 `[相对毫秒, 1]`。使用原有计时函数重算并核对交付、分位数和轮次统计，拒绝任何请求重复使用交付轨迹。预热不参与时延汇总。证据及样本核验见 `hybridrsi/glm54_direct.py` 第 101–223 行。
+
+```bash
+python -m hybridrsi.glm54_direct --config-a A.json --cases cases.json \
+  --reference reference.jsonl --output observation.json
+python -m hybridrsi.glm54_direct --config-a A.json --config-b B.json \
+  --cases cases.json --reference reference.jsonl \
+  --pair 1A.jsonl 1B.jsonl --pair 2B.jsonl 2A.jsonl --pair 3A.jsonl 3B.jsonl \
+  --output direct-audit.json
+```
+
+第一条只检查参考。第二条按实际顺序复核至少三对，检查 PID、录制区间、参考和唯一变化，沿用上节四组时延门槛。合成套件或未提供 `runtime`、`provenance` 时仅供诊断，即使 `thresholds_met=true` 也强制 `latency_passed=false`。退出码 0 表示参考复核成功或配对通过时延检查，1 表示配对未通过或仅供诊断，2 表示证据、文件或参数错误。该入口始终要求人工复核，不自动晋级。操作者须另查设备日志、实际分支、权重和套件来源、进程启动退出、回退及逐卡峰值。不能从 PID、时间戳或文件摘要独立证明设备执行。代码见 `hybridrsi/glm54_direct.py` 第 226–296 行。运行 `python -m unittest discover -s tests -p "test_glm54_direct.py" -v` 检查 CPU 模拟用例，见 `tests/test_glm54_direct.py` 第 91–247 行。
