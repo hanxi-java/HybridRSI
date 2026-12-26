@@ -104,6 +104,24 @@ class PairTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate.evaluate(a, b, cases, ref, bad)
 
+    def test_reuse_cannot_be_hidden_by_empty_packets(self):
+        a, b, cases, ref, pairs = self.data
+        copy = deepcopy(pairs[0])
+        for report in copy:
+            for row in report["results"]:
+                for sample in row["samples"]:
+                    sample["metrics"]["packets"].insert(0, [0, 0])
+            del report["evidence_digest"]
+            report["evidence_digest"] = g._digest(report)
+        with self.assertRaisesRegex(ValueError, "reused delivery"):
+            gate.evaluate(a, b, cases, ref, [*pairs[:2], copy])
+
+    def test_mtp_step_count_and_type(self):
+        counts = dict(num_spec_steps=2, num_draft_tokens=2, num_accepted_draft_tokens=1)
+        for bad in (dict(num_spec_tokens=True), dict(num_spec_steps=2049)):
+            with self.assertRaises(ValueError):
+                g._check_spec(dict(counts, **bad), True, 2048)
+
     def test_reject_inconsistent_evidence_even_with_new_digest(self):
         a, b, cases, ref, pairs = self.data
         for path, val in ((["config_digest"], "a"*64), (["reference_digest"], "b"*64),

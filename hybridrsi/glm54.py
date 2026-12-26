@@ -257,7 +257,7 @@ def _sample(result, item):
                 metrics=_timing(result["metrics"], len(outputs)), spec=result.get("spec"))
 
 
-def _check_spec(spec, mtp):
+def _check_spec(spec, mtp, output_tokens):
     if not mtp:
         if spec is not None:
             raise ValueError("unexpected speculation on a non-MTP run")
@@ -268,7 +268,8 @@ def _check_spec(spec, mtp):
                                  ("num_spec_steps", "num_draft_tokens", "num_accepted_draft_tokens"))
     histogram = spec.get("acceptance_histogram")
     if (not _int(steps) or not _int(proposed) or not _int(accepted, 0)
-            or not accepted <= proposed <= steps or spec.get("num_spec_tokens", 1) != 1
+            or not accepted <= proposed <= steps <= output_tokens
+            or type(spec.get("num_spec_tokens", 1)) is not int or spec.get("num_spec_tokens", 1) != 1
             or (histogram is not None and _digest(histogram) != _digest([steps - accepted, accepted]))):
         raise ValueError("invalid MTP1 proposal or acceptance evidence")
 
@@ -288,7 +289,7 @@ def _case(worker, item, suite, golden, mtp=False):
     samples, expected = [], golden
     for i in range(-suite["warmup"], suite["reps"]):
         sample = _sample(worker.infer(request), item)
-        _check_spec(sample["spec"], mtp)
+        _check_spec(sample["spec"], mtp, n)
         if expected is None:
             expected = sample
         else:
@@ -371,7 +372,7 @@ def _reference(reference, identity, cases, controls, cfg):
                     or any(sample.get(k) != row.get(k)
                            for k in ("input_digest", "output_digest", "length", "max_tokens"))):
                 raise ValueError("reference sample mismatch")
-            _check_spec(sample.get("spec"), mtp)
+            _check_spec(sample.get("spec"), mtp, m)
             if _digest(sample["metrics"]) != _digest(_timing(sample["metrics"], m)):
                 raise ValueError("reference sample metrics disagree with packets")
         if any(not _finite(row.get(k)) or row[k] != v for k, v in _aggregate(row["samples"]).items()):

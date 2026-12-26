@@ -76,7 +76,7 @@ def _row(row, item, reps, golden, mtp):
     measured = []
     for sample in row["samples"]:
         _expect(sample, **ids, length=n, max_tokens=m, hits=0)
-        g._check_spec(sample["spec"], mtp)
+        g._check_spec(sample["spec"], mtp, m)
         metrics = sample["metrics"]
         timing = g._timing(metrics, m)
         _expect(metrics, **{k: timing[k] for k in
@@ -112,7 +112,9 @@ def _report(report, cfg, suite, ref, seen):
     values = [_row(row, suite["cases"][i], suite["reps"], ref["results"][i] if verified else None, mtp)
               for i, row in enumerate(rows)]
     # Exclude file names and optional metadata so renamed copies cannot supply independent pairs.
-    packets = g._digest([[s["metrics"]["packets"] for s in row["samples"]] for row in rows])
+    # Compare token delivery times, ignoring empty packets and packet splits at the same instant.
+    packets = g._digest([[[float(t) for t, n in s["metrics"]["packets"] for _ in range(n)]
+                          for s in row["samples"]] for row in rows])
     if packets in seen:
         raise ValueError("reused delivery trace")
     seen.add(packets)
